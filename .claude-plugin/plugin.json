@@ -1,0 +1,9 @@
+{
+  "name": "session-prs",
+  "version": "0.1.0",
+  "description": "Muestra arriba del input los PRs que abrió esta sesión, con su estado, su CI y su review",
+  "author": { "name": "Lucas Pili", "url": "https://github.com/Raudcu" },
+  "repository": "https://github.com/Raudcu/session-prs",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

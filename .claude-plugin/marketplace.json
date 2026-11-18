@@ -1,0 +1,12 @@
+{
+  "name": "session-prs",
+  "description": "El mod session-prs para Claude Code: los PRs de la sesión, arriba del prompt",
+  "owner": { "name": "Raudcu" },
+  "plugins": [
+    {
+      "name": "session-prs",
+      "source": "./",
+      "description": "Muestra arriba del prompt los PRs que abrió la sesión, con su estado, su CI y su review"
+    }
+  ]
+}
