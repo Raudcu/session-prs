@@ -10,7 +10,7 @@ Mod para [Claude Code](https://claude.com/claude-code): muestra arriba del promp
 
 ## Qué hace
 
-- **Solo los PRs de la sesión.** Toma los que la sesión abre con `gh pr create` (también desde un script que llama a `gh` con una lista de argumentos), con una herramienta MCP que crea un PR o con `bind_pr` de la app desktop. Al reanudar una sesión los vuelve a leer de la conversación.
+- **Solo los PRs de la sesión.** Toma los que la sesión abre con `gh pr create` (también desde un script que llama a `gh` con una lista de argumentos) o con `gh api` por POST a `repos/<owner>/<repo>/pulls`, con una herramienta MCP que crea un PR o con `bind_pr` de la app desktop. Al reanudar una sesión los vuelve a leer de la conversación.
 - **Estado a la vista.** Cada PR lleva el ícono de GitHub de su estado (abierto, borrador, mergeado o cerrado), el link `repo#N`, el título y, mientras está abierto, el CI y la review.
 - **Nada desaparece.** Los mergeados y los cerrados quedan en la banda, debajo de los abiertos, y un aviso cuenta cada cambio de estado. Con más de cinco PRs, el resto queda detrás de "ver todos".
 - **Una consulta para todos.** Lee GitHub con una sola llamada (`gh api graphql`) cada 2 minutos, después de cada turno y cuando tocás `↻`. Si todos los PRs están mergeados, no consulta.

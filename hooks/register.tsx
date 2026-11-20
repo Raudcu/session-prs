@@ -6,8 +6,13 @@ import type { Pr, PrCi, PrRef, PrReview, PrState, SessionPrs } from '../types'
 // Lo que abre un PR: `gh pr create` por Bash, o una tool MCP que lo crea o lo
 // asocia a la sesión. De lo que devuelven se toman las URLs de PR. El comando
 // cuenta también como lista de argumentos de un script: ['gh','pr','create']
-// en Python, spawn('gh', ['pr', 'create']) en Node.
+// en Python, spawn('gh', ['pr', 'create']) en Node. También `gh api` con POST
+// a repos/<o>/<r>/pulls, con la ruta cortada ahí: /pulls/N/reviews no cuenta.
 const GH_PR_CREATE = /\bgh[\s'",([]+pr[\s'",([]+create\b/
+const GH_API = /\bgh\s+api\b/
+const PULLS_PATH = /(?:^|[\s'"/])repos\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pulls(?=[\s'"?]|$)/
+const GH_API_GET = /(?:-X|--method)[\s=]*['"]?GET\b/i
+const GH_API_POST = /(?:-X|--method)[\s=]*['"]?POST\b|\s(?:-[fF]|--field|--raw-field|--input)\b/
 const OPENS_PR_TOOL = /create_?pull_?request|bind_pr/i
 const PR_URL = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)/g
 
@@ -326,12 +331,33 @@ function prsOfCall(
   }
   if (tool === 'Bash') {
     const command = input.command
-    const opens = typeof command === 'string' && GH_PR_CREATE.test(command)
+    if (typeof command !== 'string') {
+      return []
+    }
+    if (GH_PR_CREATE.test(command)) {
+      return prsIn(text)
+    }
 
-    return opens ? prsIn(text) : []
+    return createdByApi(command, text)
   }
 
   return OPENS_PR_TOOL.test(tool) ? prsIn(`${JSON.stringify(input)}\n${text}`) : []
+}
+
+/** El PR que creó un `gh api` POST a /pulls: la primera URL de ese repo en la salida (html_url). */
+function createdByApi(command: string, text: string): PrRef[] {
+  if (!GH_API.test(command) || GH_API_GET.test(command) || !GH_API_POST.test(command)) {
+    return []
+  }
+  const path = PULLS_PATH.exec(command)
+  if (path === null) {
+    return []
+  }
+  const same = prsIn(text).find(
+    (pr) => pr.owner.toLowerCase() === path[1]?.toLowerCase() && pr.repo.toLowerCase() === path[2]?.toLowerCase(),
+  )
+
+  return same === undefined ? [] : [same]
 }
 
 function prsIn(text: string): PrRef[] {

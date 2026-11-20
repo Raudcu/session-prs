@@ -302,6 +302,29 @@ test('cuenta los PRs de un script que llama a gh como lista de argumentos', asyn
   await ui.unmount()
 })
 
+test('cuenta el PR que crea gh api con POST a /pulls, y no los POST a /pulls/N/...', async ($, on) => {
+  const url = (n: number) => `https://github.com/acme/web-app/pull/${n}`
+  const { clock, outputs } = engine(on, { [url(5)]: {}, [url(9)]: {} })
+  const create = 'gh api repos/acme/web-app/pulls -f title=FIX -f head=fix -f base=dev'
+  // El cuerpo del PR nuevo nombra otro PR: solo cuenta el del html_url.
+  outputs[create] = JSON.stringify({ html_url: url(5), body: `Va después de ${url(4)}` })
+  const review = 'gh api -X POST repos/acme/web-app/pulls/9/requested_reviewers -f reviewers[]=ana'
+  outputs[review] = JSON.stringify({ html_url: url(9) })
+  const list = 'gh api repos/acme/web-app/pulls -X GET -f state=open'
+  outputs[list] = JSON.stringify([{ html_url: url(9) }])
+  await $.session.start(start)
+  await clock.settle()
+
+  for (const command of [create, review, list]) {
+    await $.tool.call({ tool: 'Bash', command })
+  }
+  await clock.advance(1)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await shown(ui, 'desktop')).toEqual(['web-app#5'])
+  await ui.unmount()
+})
+
 test('un PR mergeado sigue en la banda, en violeta, y lo avisa', async ($, on) => {
   const gh: Record<string, Gh> = { [URL_36]: { ci: 'SUCCESS', review: 'APPROVED' } }
   const { clock, runs, toasts } = engine(on, gh)
