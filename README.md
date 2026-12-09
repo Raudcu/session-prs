@@ -10,7 +10,8 @@ Mod para [Claude Code](https://claude.com/claude-code): muestra arriba del promp
 
 ## Qué hace
 
-- **Solo los PRs de la sesión.** Toma los que la sesión abre con `gh pr create` (también desde un script que llama a `gh` con una lista de argumentos) o con `gh api` por POST a `repos/<owner>/<repo>/pulls`, con una herramienta MCP que crea un PR o con `bind_pr` de la app desktop. Al reanudar una sesión los vuelve a leer de la conversación.
+- **Solo los PRs de la sesión.** Toma los que la sesión abre con `gh pr create` (también desde un script que llama a `gh` con una lista de argumentos) o con `gh api` por POST a `repos/<owner>/<repo>/pulls`, con una herramienta MCP que crea un PR o con `bind_pr` de la app desktop.
+- **Sobrevive a las compactaciones.** La lista se guarda con la conversación: vuelve al reanudar la sesión, en un fork y después de una compactación. Una sesión que no la tiene guardada la arma una vez, leyendo su transcript entero.
 - **Estado a la vista.** Cada PR lleva el ícono de GitHub de su estado (abierto, borrador, mergeado o cerrado), el link `repo#N`, el título y, mientras está abierto, el CI y la review.
 - **Nada desaparece.** Los mergeados y los cerrados quedan en la banda, debajo de los abiertos, y un aviso cuenta cada cambio de estado. Con más de cinco PRs, el resto queda detrás de "ver todos".
 - **Una consulta para todos.** Lee GitHub con una sola llamada (`gh api graphql`) cada 2 minutos, después de cada turno y cuando tocás `↻`. Si todos los PRs están mergeados, no consulta.
@@ -20,7 +21,7 @@ No agrega nada al contexto del modelo: solo dibuja en pantalla.
 
 ## Requisitos
 
-- Claude Code con soporte de mods. Probado con la versión 2.1.325.
+- Claude Code con soporte de mods. Probado con la versión 2.1.335.
 - [`gh`](https://cli.github.com/) instalado y con sesión iniciada (`gh auth login`). El mod consulta el estado de los PRs con tu usuario de GitHub.
 
 ## Instalación
@@ -48,7 +49,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-El código está en [`hooks/register.tsx`](hooks/register.tsx) y los tests en [`tests/`](tests/).
+El código está en [`hooks/`](hooks/): [`register.tsx`](hooks/register.tsx) dibuja la banda y consulta GitHub, y [`detect.ts`](hooks/detect.ts) reconoce las llamadas que abren un PR, en vivo y en el transcript. Los tests están en [`tests/`](tests/).
 
 ## Licencia
 

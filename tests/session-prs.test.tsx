@@ -102,8 +102,17 @@ function graphql(argv: readonly string[], gh: Record<string, Gh>): string {
   return JSON.stringify({ data })
 }
 
-/** El motor debajo del mod: GitHub, el transcript y las tools, en memoria. */
-function engine(on: On, gh: Record<string, Gh>, transcript: SessionMessage[] = []) {
+/**
+ * El motor debajo del mod: GitHub, la conversación y las tools, en memoria.
+ * `transcript`: lo que queda en la conversación; `transcriptPath`: su archivo
+ * entero, vacío si la sesión no guarda uno.
+ */
+function engine(
+  on: On,
+  gh: Record<string, Gh>,
+  transcript: SessionMessage[] = [],
+  transcriptPath = '',
+) {
   const clock = mock.clock(on, { now: Date.parse('2026-11-18T15:00:00Z') })
   const runs: string[][] = []
   const outputs: Record<string, string> = { [CREATE]: `${URL_36}\n` }
@@ -116,6 +125,7 @@ function engine(on: On, gh: Record<string, Gh>, transcript: SessionMessage[] = [
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.messages', () => ({ value: transcript }))
+  on('session.info', () => ({ value: { transcriptPath } }) as never)
   on('tool.call', (_, e) => {
     const text = e.tool === 'Bash' ? (outputs[e.command] ?? '') : ''
 
@@ -154,6 +164,67 @@ function created(urls: readonly string[]): SessionMessage[] {
 }
 
 const start = { cwd: '/', surface: 'desktop', isInteractive: true } as const
+
+const OPENED = { plugin: 'session-prs', key: 'opened' } as const
+const CHUNK = 2 * 1024 * 1024 // lo que el mod lee del transcript por vez; un test lo comprueba
+
+/** Una fila del transcript (JSONL) como las que escribe una sesión. */
+function row(type: 'assistant' | 'user', content: unknown): string {
+  return JSON.stringify({ parentUuid: null, isSidechain: false, type, message: { role: type, content } })
+}
+const call = (id: string, name: string, input: Record<string, unknown>) =>
+  row('assistant', [{ type: 'tool_use', id, name, input }])
+const answer = (id: string, content: unknown) =>
+  row('user', [{ type: 'tool_result', tool_use_id: id, content }])
+
+/** Archivos en memoria, leídos por bytes como $.fs.read: un carácter cortado en el borde sale U+FFFD. */
+function files(on: On, contents: Record<string, string>) {
+  const bytes = new Map(Object.entries(contents).map(([path, text]) => [path, new TextEncoder().encode(text)]))
+  const folderOf = (path: string) => path.slice(0, path.lastIndexOf('/'))
+  const reads: { path: string; offset: number; length: number; text: string }[] = []
+  let failure: string | null = null
+
+  on('fs.exists', (_, e) => ({ value: bytes.has(e.path) || [...bytes.keys()].some(path => folderOf(path) === e.path) }))
+  on('fs.list', (_, e) => ({
+    value: [...bytes.entries()]
+      .filter(([path]) => folderOf(path) === e.path)
+      .map(([path, data]) => ({ name: path.slice(path.lastIndexOf('/') + 1), kind: 'file', size: data.length })),
+  }) as never)
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: bytes.get(e.path)?.length ?? 0, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', (_, e) => {
+    if (failure !== null) {
+      return { deny: failure }
+    }
+    const data = bytes.get(e.path) ?? new Uint8Array()
+    const offset = e.offset ?? 0
+    const length = e.length ?? data.length
+    const text = new TextDecoder().decode(data.subarray(offset, offset + length))
+    reads.push({ path: e.path, offset, length, text })
+
+    return { value: text }
+  })
+
+  return {
+    reads,
+    fail: (reason: string | null) => {
+      failure = reason
+    },
+  }
+}
+
+/** Las escrituras de lo que se guarda con la conversación, en orden. */
+function keptWrites(on: On) {
+  const writes: { lasts: unknown; value: string }[] = []
+  on('state.set', async (_, e, next) => {
+    if (e.plugin === OPENED.plugin && e.key === OPENED.key) {
+      writes.push({ lasts: e.lasts, value: JSON.stringify(e.value) })
+    }
+
+    return next(e)
+  })
+
+  return writes
+}
 
 test('un PR que abre la sesión aparece arriba del input, en verde', async ($, on) => {
   const { clock, runs } = engine(on, { [URL_36]: { ci: 'FAILURE' } })
@@ -435,6 +506,175 @@ test('al reanudar la sesión toma los PRs del transcript', async ($, on) => {
     expect(await shown(ui, surface)).toEqual(['deploy-scripts#36'])
     await ui.unmount()
   }
+})
+
+test('guarda con la conversación cada PR que abre la sesión, y los refrescos no lo tocan', async ($, on) => {
+  const writes = keptWrites(on)
+  const { clock } = engine(on, { [URL_36]: {} })
+  await $.session.start(start)
+  await clock.settle()
+  await $.tool.call({ tool: 'Bash', command: CREATE })
+  await clock.advance(1)
+  await clock.advance(2 * 60_000)
+  await clock.advance(2 * 60_000)
+
+  // Al arrancar: nada que buscar en el transcript; después, el PR.
+  expect(writes).toHaveLength(2)
+  for (const write of writes) {
+    expect(write.lasts).toBe('transcript')
+  }
+  expect(writes[1]?.value).toContain(URL_36)
+  expect(writes[1]?.value).toContain('"isScanned":true')
+})
+
+test('después de una compactación vuelven los PRs guardados con la conversación', async ($, on) => {
+  // La conversación compactada ya no tiene el `gh pr create`; lo guardado lo
+  // devuelve el motor antes de que arranque la sesión.
+  const other = 'https://github.com/acme/otro/pull/5'
+  const { clock, runs } = engine(on, { [URL_36]: {}, [other]: {} }, [], '/proj/s1.jsonl')
+  // Ya se buscó en todo el transcript: lo que tenga no se vuelve a leer.
+  const { reads } = files(on, {
+    '/proj/s1.jsonl': `${call('t1', 'Bash', { command: 'gh pr create --repo acme/otro' })}\n${answer('t1', `${other}\n`)}\n`,
+  })
+  const saved = {
+    shape: 'session-prs-opened-1',
+    value: {
+      prs: [
+        { owner: 'acme', repo: 'deploy-scripts', number: 36, url: URL_36 },
+        // El transcript se puede editar: lo que no es la URL de un PR se descarta.
+        { owner: 'acme', repo: 'x', number: 1, url: 'javascript:alert(1)' },
+        'basura',
+      ],
+      isScanned: true,
+    },
+  }
+  on('state.get', (_, e, next) =>
+    e.plugin === OPENED.plugin && e.key === OPENED.key
+      ? ({ value: { value: saved, version: 1 } } as never)
+      : next(e),
+  )
+  await $.session.start(start)
+  await clock.settle()
+
+  expect(reads).toEqual([])
+  expect(runs).toHaveLength(1)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await shown(ui, surface)).toEqual(['deploy-scripts#36'])
+    await ui.unmount()
+  }
+})
+
+test('la primera vez busca los PRs en todo el transcript, también lo que sacó una compactación', async ($, on) => {
+  const url = (repo: string, n: number) => `https://github.com/acme/${repo}/pull/${n}`
+  const size = (text: string) => new TextEncoder().encode(text).length
+  const head = [
+    // api-request-blob repite lo que se mandó al modelo: no es la conversación.
+    JSON.stringify({
+      type: 'api-request-blob',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'blob', name: 'Bash', input: { command: 'gh pr create --repo acme/blob' } }],
+      },
+    }),
+    answer('blob', `${url('blob', 99)}\n`),
+    call('t1', 'Bash', { command: 'gh pr create --repo acme/web-app --title "FIX"' }),
+  ]
+  // El resultado de t1 queda partido entre dos lecturas, por la mitad de la ñ.
+  const result = answer('t1', `Creado en la rama ñandú: ${url('web-app', 3)}\n`)
+  const tail = [
+    call('t2', 'mcp__ccd_pr__bind_pr', { url: url('web-app', 4) }),
+    answer('t2', [{ type: 'text', text: 'Vinculado.' }]),
+    call('t3', 'Bash', { command: 'gh pr view 7 --repo acme/web-app' }),
+    answer('t3', `${url('web-app', 7)}\n`),
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary' }),
+  ]
+  const before = head.map(line => `${line}\n`).join('')
+  const filler = (n: number) => row('user', 'x'.repeat(n))
+  const cut = size(result.slice(0, result.indexOf('ñ'))) + 1
+  const pad = CHUNK - size(before) - size(filler(0)) - 1 - cut
+  const main = `${before}${filler(pad)}\n${result}\n${tail.join('\n')}\n`
+  const agent = `${call('a1', 'Bash', { command: 'gh pr create --repo acme/agent-repo --fill' })}\n${answer('a1', `${url('agent-repo', 2)}\n`)}\n`
+  const gh = { [url('web-app', 3)]: {}, [url('web-app', 4)]: {}, [url('agent-repo', 2)]: {}, [URL_36]: {} }
+
+  const writes = keptWrites(on)
+  // Después de la compactación, en la conversación queda solo el último PR.
+  const { clock } = engine(on, gh, created([URL_36]), '/proj/s1.jsonl')
+  const { reads } = files(on, {
+    '/proj/s1.jsonl': main,
+    '/proj/s1/subagents/agent-a1.jsonl': agent,
+    '/proj/s1/subagents/notas.txt': `gh pr create\n${url('notas', 1)}\n`,
+  })
+  await $.session.start(start)
+  await clock.settle()
+
+  const ofMain = reads.filter(read => read.path === '/proj/s1.jsonl')
+  expect(ofMain.map(read => [read.offset, read.length])).toEqual([
+    [0, CHUNK],
+    [CHUNK, size(main) - CHUNK],
+  ])
+  expect(ofMain[0]?.text.endsWith('�')).toBe(true)
+  expect(reads.map(read => read.path)).not.toContain('/proj/s1/subagents/notas.txt')
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await shown(ui, surface)).toEqual(['web-app#3', 'web-app#4', 'agent-repo#2', 'deploy-scripts#36'])
+    await ui.unmount()
+  }
+
+  const last = writes.at(-1)
+  expect(last?.lasts).toBe('transcript')
+  expect(last?.value).toContain('"isScanned":true')
+  for (const found of [url('web-app', 3), url('web-app', 4), url('agent-repo', 2), URL_36]) {
+    expect(last?.value).toContain(found)
+  }
+
+  // Una recarga del mod no lo vuelve a leer.
+  await $.session.start(start)
+  await clock.settle()
+  expect(reads.filter(read => read.path === '/proj/s1.jsonl')).toHaveLength(2)
+})
+
+test('si no puede leer el transcript, lo vuelve a buscar al arrancar otra vez', async ($, on) => {
+  const url = 'https://github.com/acme/web-app/pull/3'
+  const transcript = `${call('t1', 'Bash', { command: 'gh pr create --repo acme/web-app' })}\n${answer('t1', `${url}\n`)}\n`
+  const { clock } = engine(on, { [url]: {}, [URL_36]: {} }, created([URL_36]), '/proj/s1.jsonl')
+  const disk = files(on, { '/proj/s1.jsonl': transcript })
+  disk.fail('EACCES: permission denied')
+  await $.session.start(start)
+  await clock.settle()
+
+  // Lo que queda en la conversación aparece igual.
+  const first = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await shown(first, 'desktop')).toEqual(['deploy-scripts#36'])
+  await first.unmount()
+
+  disk.fail(null)
+  await $.session.start(start)
+  await clock.settle()
+  const second = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await shown(second, 'desktop')).toEqual(['deploy-scripts#36', 'web-app#3'])
+  await second.unmount()
+})
+
+test('con /clear la conversación nueva arranca sin los PRs de la anterior', async ($, on) => {
+  const writes = keptWrites(on)
+  const { clock } = engine(on, { [URL_36]: {} })
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  await $.session.start(start)
+  await clock.settle()
+  await $.tool.call({ tool: 'Bash', command: CREATE })
+  await clock.advance(1)
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: false } as never)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await shown(ui, 'desktop')).toEqual([])
+  await ui.unmount()
+  // No marca ningún transcript como leído: el de la anterior se vuelve a leer al reanudarla.
+  const last = writes.at(-1)
+  expect(last?.lasts).toBe('transcript')
+  expect(last?.value).not.toContain(URL_36)
+  expect(last?.value).toContain('"isScanned":false')
 })
 
 test('si gh falla, la banda lo avisa y el PR sigue a la vista', async ($, on) => {

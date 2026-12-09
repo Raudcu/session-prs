@@ -1,20 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { Color, EngineInterface, Register, SessionMessage } from 'claude-code'
 
-import type { Pr, PrCi, PrRef, PrReview, PrState, SessionPrs } from '../types'
-
-// Lo que abre un PR: `gh pr create` por Bash, o una tool MCP que lo crea o lo
-// asocia a la sesión. De lo que devuelven se toman las URLs de PR. El comando
-// cuenta también como lista de argumentos de un script: ['gh','pr','create']
-// en Python, spawn('gh', ['pr', 'create']) en Node. También `gh api` con POST
-// a repos/<o>/<r>/pulls, con la ruta cortada ahí: /pulls/N/reviews no cuenta.
-const GH_PR_CREATE = /\bgh[\s'",([]+pr[\s'",([]+create\b/
-const GH_API = /\bgh\s+api\b/
-const PULLS_PATH = /(?:^|[\s'"/])repos\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pulls(?=[\s'"?]|$)/
-const GH_API_GET = /(?:-X|--method)[\s=]*['"]?GET\b/i
-const GH_API_POST = /(?:-X|--method)[\s=]*['"]?POST\b|\s(?:-[fF]|--field|--raw-field|--input)\b/
-const OPENS_PR_TOOL = /create_?pull_?request|bind_pr/i
-const PR_URL = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)/g
+import type { OpenedPrs, Pr, PrCi, PrRef, PrReview, PrState, SessionPrs } from '../types'
+import { isRecord, keyOf, prsIn, prsOfCall, transcriptScan } from './detect'
 
 const FIELDS = `fragment F on PullRequest {
   number title state isDraft reviewDecision
@@ -27,6 +15,7 @@ const MIN_GAP_MS = 20_000 // los refrescos automáticos no se repiten antes de e
 const TIMEOUT_MS = 30_000
 const MAX_PER_QUERY = 40
 const PREVIEW = 5 // filas a la vista antes de "ver todos"
+const CHUNK = 2 * 1024 * 1024 // bytes por lectura del transcript; $.fs.read no da más de 4 MiB
 
 const EMPTY: SessionPrs = {
   prs: [],
@@ -34,6 +23,7 @@ const EMPTY: SessionPrs = {
   error: null,
   isRefreshing: false,
 }
+const NONE_OPENED: OpenedPrs = { prs: [], isScanned: false }
 
 // Cambiá el tag si cambian los campos de SessionPrs: descarta lo que guardó
 // una versión anterior, que sobrevive a las recargas del mod.
@@ -43,6 +33,15 @@ const list = atom({ plugin: 'session-prs', key: 'list' } as const, EMPTY, {
 const isExpanded = atom(
   { plugin: 'session-prs', key: 'isExpanded' } as const,
   false,
+)
+// Los PRs que abrió la conversación, guardados con ella: el motor los devuelve
+// al reanudarla, en un fork y después de una compactación, que saca del
+// transcript las llamadas que los abrieron. Cada escritura lleva `lasts`: una
+// sin eso deja de traerlos. Un valor guardado con otro tag se lee vacío.
+const opened = atom(
+  { plugin: 'session-prs', key: 'opened' } as const,
+  NONE_OPENED,
+  { shape: 'session-prs-opened-1' },
 )
 
 // Los colores de GitHub: verde abierto, gris borrador, violeta mergeado, rojo cerrado.
@@ -163,6 +162,9 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
       await update($, list, () => EMPTY)
+      // Sin los PRs de la conversación anterior y sin marcarla como leída: si
+      // esto queda guardado con ella, al reanudarla se vuelve a leer entera.
+      await update($, opened, () => NONE_OPENED, { lasts: 'transcript' })
     }
 
     return next(e)
@@ -291,9 +293,21 @@ export const register: Register = on => {
   })
 }
 
-/** Los PRs que ya figuran en el transcript: los de la sesión y sus subagentes. */
+/**
+ * Los PRs que la sesión ya había abierto, al arrancar o recargar el mod: los
+ * guardados con la conversación; si nunca se buscaron, los de todo el
+ * transcript; y los que quedan en la conversación, con los de sus subagentes.
+ */
 async function seed($: EngineInterface): Promise<void> {
-  const refs: PrRef[] = []
+  const saved = restored(await read($, opened))
+  const refs: PrRef[] = [...saved.refs]
+  let isScanned = saved.isScanned
+  if (!isScanned) {
+    const whole = await scanTranscript($)
+    refs.push(...whole.refs)
+    isScanned = whole.isComplete
+  }
+
   const agents = new Set<string>()
   const scan = (rows: readonly SessionMessage[]) => {
     for (const row of rows) {
@@ -314,65 +328,87 @@ async function seed($: EngineInterface): Promise<void> {
     }
   }
 
-  if (refs.length > 0) {
-    await track($, refs)
-  }
+  await track($, refs, isScanned)
   await refresh($, true)
 }
 
-/** Las URLs de PR que devolvió una llamada que abre un PR; ninguna si no lo abre. */
-function prsOfCall(
-  tool: string,
-  input: Readonly<Record<string, unknown>>,
-  text: string | undefined,
-): PrRef[] {
-  if (text === undefined) {
-    return []
+/** Lo guardado con la conversación, revisado: el archivo se puede editar, así que de cada PR vale su URL. */
+function restored(saved: OpenedPrs): { refs: PrRef[]; isScanned: boolean } {
+  const prs: readonly unknown[] = Array.isArray(saved.prs) ? saved.prs : []
+
+  return {
+    refs: prs.flatMap(ref => (isRecord(ref) && typeof ref.url === 'string' ? prsIn(ref.url) : [])),
+    isScanned: saved.isScanned === true,
   }
-  if (tool === 'Bash') {
-    const command = input.command
-    if (typeof command !== 'string') {
-      return []
+}
+
+/**
+ * Los PRs de todo el transcript, con lo que las compactaciones sacaron de la
+ * conversación y los de los subagentes. `isComplete`: se leyó todo; si no, se
+ * vuelve a buscar la próxima vez que arranque.
+ */
+async function scanTranscript($: EngineInterface): Promise<{ refs: PrRef[]; isComplete: boolean }> {
+  const refs: PrRef[] = []
+  let isComplete = true
+  try {
+    const { transcriptPath } = await $.session.info()
+    if (transcriptPath === '') {
+      return { refs, isComplete }
     }
-    if (GH_PR_CREATE.test(command)) {
-      return prsIn(text)
+    // El de cada subagente está en <transcript sin .jsonl>/subagents/.
+    const folder = `${transcriptPath.replace(/\.jsonl$/, '')}/subagents`
+    for (const file of [transcriptPath, ...(await jsonlIn($, folder))]) {
+      try {
+        refs.push(...(await scanFile($, file)))
+      } catch (failure) {
+        isComplete = false
+        $.ui.log(`session-prs: no se pudo leer ${file}: ${messageOf(failure)}`, { to: 'debug' })
+      }
     }
-
-    return createdByApi(command, text)
+  } catch (failure) {
+    isComplete = false
+    $.ui.log(`session-prs: no se pudo leer el transcript: ${messageOf(failure)}`, { to: 'debug' })
   }
 
-  return OPENS_PR_TOOL.test(tool) ? prsIn(`${JSON.stringify(input)}\n${text}`) : []
+  return { refs, isComplete }
 }
 
-/** El PR que creó un `gh api` POST a /pulls: la primera URL de ese repo en la salida (html_url). */
-function createdByApi(command: string, text: string): PrRef[] {
-  if (!GH_API.test(command) || GH_API_GET.test(command) || !GH_API_POST.test(command)) {
+/** Un transcript leído de a trozos; una sesión nueva todavía no tiene el suyo. */
+async function scanFile($: EngineInterface, path: string): Promise<PrRef[]> {
+  if (!(await $.fs.exists(path))) {
     return []
   }
-  const path = PULLS_PATH.exec(command)
-  if (path === null) {
+  const { size } = await $.fs.stat(path)
+  const scan = transcriptScan()
+  // Avanza por bytes pedidos: un carácter cortado en el borde de un trozo sale
+  // como U+FFFD, y lo que se busca (comandos, ids, URLs) es ASCII.
+  for (let offset = 0; offset < size; offset += CHUNK) {
+    scan.push(await $.fs.read(path, { as: 'text', offset, length: Math.min(CHUNK, size - offset) }))
+  }
+
+  return scan.end()
+}
+
+async function jsonlIn($: EngineInterface, folder: string): Promise<string[]> {
+  if (!(await $.fs.exists(folder))) {
     return []
   }
-  const same = prsIn(text).find(
-    (pr) => pr.owner.toLowerCase() === path[1]?.toLowerCase() && pr.repo.toLowerCase() === path[2]?.toLowerCase(),
-  )
 
-  return same === undefined ? [] : [same]
+  return (await $.fs.list(folder))
+    .filter(entry => entry.kind === 'file' && entry.name.endsWith('.jsonl'))
+    .map(entry => `${folder}/${entry.name}`)
 }
 
-function prsIn(text: string): PrRef[] {
-  const found = new Map<string, PrRef>()
-  for (const match of text.matchAll(PR_URL)) {
-    const [, owner = '', repo = '', digits = ''] = match
-    const url = `https://github.com/${owner}/${repo}/pull/${digits}`
-    found.set(keyOf(url), { owner, repo, number: Number(digits), url })
+/**
+ * Suma los PRs que no estaban a la banda y a lo guardado con la conversación;
+ * `isScanned`: ya se buscaron en todo el transcript. Dice si sumó alguno a la banda.
+ */
+async function track($: EngineInterface, refs: readonly PrRef[], isScanned = false): Promise<boolean> {
+  await keep($, refs, isScanned)
+  if (refs.length === 0) {
+    return false
   }
 
-  return [...found.values()]
-}
-
-/** Suma los PRs que no estaban; dice si sumó alguno. */
-async function track($: EngineInterface, refs: readonly PrRef[]): Promise<boolean> {
   let added = 0
   await update($, list, current => {
     const known = new Set(current.prs.map(pr => keyOf(pr.url)))
@@ -391,6 +427,32 @@ async function track($: EngineInterface, refs: readonly PrRef[]): Promise<boolea
   })
 
   return added > 0
+}
+
+/** Guarda con la conversación los PRs nuevos; sin nada nuevo no escribe. */
+async function keep($: EngineInterface, refs: readonly PrRef[], isScanned: boolean): Promise<void> {
+  const saved = restored(await read($, opened))
+  const known = new Set(saved.refs.map(ref => keyOf(ref.url)))
+  if (!refs.some(ref => !known.has(keyOf(ref.url))) && (saved.isScanned || !isScanned)) {
+    return
+  }
+
+  await update(
+    $,
+    opened,
+    current => {
+      const base = restored(current)
+      const prs = new Map(base.refs.map(ref => [keyOf(ref.url), ref]))
+      for (const ref of refs) {
+        if (!prs.has(keyOf(ref.url))) {
+          prs.set(keyOf(ref.url), { owner: ref.owner, repo: ref.repo, number: ref.number, url: ref.url })
+        }
+      }
+
+      return { prs: [...prs.values()], isScanned: base.isScanned || isScanned }
+    },
+    { lasts: 'transcript' },
+  )
 }
 
 async function refresh($: EngineInterface, isAsked: boolean): Promise<void> {
@@ -598,10 +660,6 @@ function isWellFormed(pr: Pr): boolean {
     typeof pr.number === 'number' &&
     pr.state in ORDER
   )
-}
-
-function keyOf(url: string): string {
-  return url.toLowerCase()
 }
 
 function parse(text: string): Answer | null {

@@ -32,8 +32,15 @@ export type SessionPrs = {
   isRefreshing: boolean
 }
 
+/** Los PRs que abrió la conversación, guardados con ella: sobreviven a una compactación. */
+export type OpenedPrs = {
+  prs: PrRef[]
+  /** Ya se buscaron en todo el transcript, con lo que las compactaciones sacaron de la conversación. */
+  isScanned: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    'session-prs': { list: Shaped<SessionPrs>; isExpanded: boolean }
+    'session-prs': { list: Shaped<SessionPrs>; isExpanded: boolean; opened: Shaped<OpenedPrs> }
   }
 }
