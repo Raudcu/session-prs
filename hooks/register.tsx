@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Color, EngineInterface, Register, SessionMessage } from 'claude-code'
 
 import type { OpenedPrs, Pr, PrCi, PrRef, PrReview, PrState, SessionPrs } from '../types'
-import { isRecord, keyOf, prsIn, prsOfCall, transcriptScan } from './detect'
+import { isRecord, keyOf, opensPr, prsIn, prsOfCall, transcriptScan } from './detect'
 
 const FIELDS = `fragment F on PullRequest {
   number title state isDraft reviewDecision
@@ -16,6 +16,12 @@ const TIMEOUT_MS = 30_000
 const MAX_PER_QUERY = 40
 const PREVIEW = 5 // filas a la vista antes de "ver todos"
 const CHUNK = 2 * 1024 * 1024 // bytes por lectura del transcript; $.fs.read no da más de 4 MiB
+// Cuándo se vuelve a leer el transcript después de una llamada que abre un PR
+// sin traer su URL: la app asocia el PR a la sesión hasta 60 s después.
+const RELINK_MS = [20_000, 90_000]
+// La versión de la lectura del transcript: lo guardado con otra se vuelve a
+// leer una vez, sin perder lo que ya tenía.
+const SCAN_VERSION = 2
 
 const EMPTY: SessionPrs = {
   prs: [],
@@ -140,8 +146,16 @@ export const register: Register = on => {
     await safely($, async () => {
       const input = e as unknown as Readonly<Record<string, unknown>>
       const refs = prsOfCall(String(e.tool), input, result.text)
-      if (refs.length > 0 && (await track($, refs))) {
-        $.clock.after(1, () => void safely($, () => refresh($, true)))
+      if (refs.length > 0) {
+        if (await track($, refs)) {
+          $.clock.after(1, () => void safely($, () => refresh($, true)))
+        }
+      } else if (opensPr(String(e.tool), input)) {
+        // Sin la URL en la salida, el PR sale de la fila con que la app lo
+        // asocia a la sesión, que llega después.
+        for (const delay of RELINK_MS) {
+          $.clock.after(delay, () => void safely($, () => relink($)))
+        }
       }
     })
 
@@ -295,8 +309,9 @@ export const register: Register = on => {
 
 /**
  * Los PRs que la sesión ya había abierto, al arrancar o recargar el mod: los
- * guardados con la conversación; si nunca se buscaron, los de todo el
- * transcript; y los que quedan en la conversación, con los de sus subagentes.
+ * guardados con la conversación; si nunca se buscaron con esta versión de la
+ * lectura, los de todo el transcript; y los que quedan en la conversación, con
+ * los de sus subagentes.
  */
 async function seed($: EngineInterface): Promise<void> {
   const saved = restored(await read($, opened))
@@ -332,13 +347,24 @@ async function seed($: EngineInterface): Promise<void> {
   await refresh($, true)
 }
 
-/** Lo guardado con la conversación, revisado: el archivo se puede editar, así que de cada PR vale su URL. */
+/**
+ * Lo guardado con la conversación, revisado: el archivo se puede editar, así que
+ * de cada PR vale su URL. Leído con otra versión de la lectura, cuenta como no leído.
+ */
 function restored(saved: OpenedPrs): { refs: PrRef[]; isScanned: boolean } {
   const prs: readonly unknown[] = Array.isArray(saved.prs) ? saved.prs : []
 
   return {
     refs: prs.flatMap(ref => (isRecord(ref) && typeof ref.url === 'string' ? prsIn(ref.url) : [])),
-    isScanned: saved.isScanned === true,
+    isScanned: saved.isScanned === true && saved.scanVersion === SCAN_VERSION,
+  }
+}
+
+/** Después de una llamada que abre un PR sin traer su URL: el transcript entero otra vez. */
+async function relink($: EngineInterface): Promise<void> {
+  const whole = await scanTranscript($)
+  if (await track($, whole.refs)) {
+    await refresh($, true)
   }
 }
 
@@ -449,7 +475,7 @@ async function keep($: EngineInterface, refs: readonly PrRef[], isScanned: boole
         }
       }
 
-      return { prs: [...prs.values()], isScanned: base.isScanned || isScanned }
+      return { prs: [...prs.values()], isScanned: base.isScanned || isScanned, scanVersion: SCAN_VERSION }
     },
     { lasts: 'transcript' },
   )

@@ -37,6 +37,8 @@ export type OpenedPrs = {
   prs: PrRef[]
   /** Ya se buscaron en todo el transcript, con lo que las compactaciones sacaron de la conversación. */
   isScanned: boolean
+  /** La versión de la lectura del transcript que los buscó; con otra, se vuelve a leer. */
+  scanVersion?: number
 }
 
 declare module 'claude-code' {

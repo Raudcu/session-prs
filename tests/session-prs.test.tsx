@@ -176,6 +176,24 @@ const call = (id: string, name: string, input: Record<string, unknown>) =>
   row('assistant', [{ type: 'tool_use', id, name, input }])
 const answer = (id: string, content: unknown) =>
   row('user', [{ type: 'tool_result', tool_use_id: id, content }])
+/** La misma fila, con la hora en que se escribió. */
+const at = (line: string, timestamp: string) => JSON.stringify({ ...JSON.parse(line), timestamp })
+/** La fila con que la app asocia un PR a la sesión; la repite en cada turno. */
+function linked(url: string, timestamp: string): string {
+  const [, owner = '', repo = '', digits = ''] = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(url) ?? []
+
+  return JSON.stringify({
+    type: 'pr-link',
+    sessionId: 's1',
+    prNumber: Number(digits),
+    prUrl: url,
+    prRepository: `${owner}/${repo}`,
+    timestamp,
+  })
+}
+const lines = (rows: readonly string[]) => rows.map(line => `${line}\n`).join('')
+// Lo que agrega gh después de la URL al crear un PR: con `| tail -1` queda solo esto.
+const GH_TIP = '  - Event subscriptions are in preview and may not be enabled for your account.\n'
 
 /** Archivos en memoria, leídos por bytes como $.fs.read: un carácter cortado en el borde sale U+FFFD. */
 function files(on: On, contents: Record<string, string>) {
@@ -208,6 +226,9 @@ function files(on: On, contents: Record<string, string>) {
     reads,
     fail: (reason: string | null) => {
       failure = reason
+    },
+    put: (path: string, text: string) => {
+      bytes.set(path, new TextEncoder().encode(text))
     },
   }
 }
@@ -546,6 +567,7 @@ test('después de una compactación vuelven los PRs guardados con la conversaci�
         'basura',
       ],
       isScanned: true,
+      scanVersion: 2,
     },
   }
   on('state.get', (_, e, next) =>
@@ -655,6 +677,117 @@ test('si no puede leer el transcript, lo vuelve a buscar al arrancar otra vez', 
   const second = await $.ui.mount({ ...BAND, surface: 'desktop' })
   expect(await shown(second, 'desktop')).toEqual(['deploy-scripts#36', 'web-app#3'])
   await second.unmount()
+})
+
+test('si la salida no trae la URL del PR, toma el que la app asocia a la sesión enseguida', async ($, on) => {
+  const url = (repo: string, n: number) => `https://github.com/acme/${repo}/pull/${n}`
+  const main = lines([
+    linked(url('otro', 2), '2026-11-18T14:59:00Z'),
+    at(call('t1', 'Bash', { command: 'gh pr create --repo acme/web-app --fill 2>&1 | tail -1' }), '2026-11-18T15:00:00Z'),
+    at(answer('t1', GH_TIP), '2026-11-18T15:00:03Z'),
+    // Uno que la app ya tenía asociado vuelve en cada turno: no es el nuevo.
+    linked(url('otro', 2), '2026-11-18T15:00:04Z'),
+    // De otro repo que el del comando, aunque llegue en el lapso.
+    linked(url('docs', 5), '2026-11-18T15:00:05Z'),
+    linked(url('web-app', 3), '2026-11-18T15:00:08Z'),
+    linked(url('web-app', 3), '2026-11-18T15:00:20Z'),
+    // Sin repo en el comando, el primero nuevo del lapso.
+    at(call('t2', 'Bash', { command: 'gh pr create --fill | tail -1' }), '2026-11-18T15:10:00Z'),
+    at(answer('t2', GH_TIP), '2026-11-18T15:10:02Z'),
+    linked(url('api', 7), '2026-11-18T15:10:06Z'),
+    // Fuera del lapso de cualquier llamada que abre un PR.
+    linked(url('web-app', 9), '2026-11-18T15:30:00Z'),
+  ])
+  const writes = keptWrites(on)
+  const { clock } = engine(on, { [url('web-app', 3)]: {}, [url('api', 7)]: {} }, [], '/proj/s1.jsonl')
+  files(on, { '/proj/s1.jsonl': main })
+  await $.session.start(start)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await shown(ui, 'desktop')).toEqual(['web-app#3', 'api#7'])
+  await ui.unmount()
+  const last = writes.at(-1)
+  expect(last?.value).toContain('"scanVersion":2')
+  expect(last?.value).not.toContain(url('docs', 5))
+  expect(last?.value).not.toContain(url('web-app', 9))
+})
+
+test('lo que guardó otra versión de la lectura se vuelve a leer una vez, sin perder lo que tenía', async ($, on) => {
+  const url = 'https://github.com/acme/web-app/pull/3'
+  const main = lines([
+    at(call('t1', 'Bash', { command: 'gh pr create --repo acme/web-app --fill | tail -1' }), '2026-11-18T15:00:00Z'),
+    at(answer('t1', GH_TIP), '2026-11-18T15:00:03Z'),
+    linked(url, '2026-11-18T15:00:08Z'),
+  ])
+  const writes = keptWrites(on)
+  const { clock } = engine(on, { [url]: {}, [URL_36]: {} }, [], '/proj/s1.jsonl')
+  const { reads } = files(on, { '/proj/s1.jsonl': main })
+  // La lectura anterior no encontró este PR y quedó guardada como hecha.
+  const saved = {
+    shape: 'session-prs-opened-1',
+    value: { prs: [{ owner: 'acme', repo: 'deploy-scripts', number: 36, url: URL_36 }], isScanned: true },
+  }
+  let isFirst = true
+  on('state.get', (_, e, next) => {
+    if (isFirst && e.plugin === OPENED.plugin && e.key === OPENED.key) {
+      isFirst = false
+
+      return { value: { value: saved, version: 1 } } as never
+    }
+
+    return next(e)
+  })
+  await $.session.start(start)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await shown(ui, 'desktop')).toEqual(['deploy-scripts#36', 'web-app#3'])
+  await ui.unmount()
+  const last = writes.at(-1)
+  expect(last?.lasts).toBe('transcript')
+  expect(last?.value).toContain('"isScanned":true')
+  expect(last?.value).toContain('"scanVersion":2')
+  expect(last?.value).toContain(URL_36)
+  expect(last?.value).toContain(url)
+
+  // Con la versión actual guardada, una recarga no lo vuelve a leer.
+  await $.session.start(start)
+  await clock.settle()
+  expect(reads).toHaveLength(1)
+})
+
+test('en vivo, si la salida no trae la URL, después busca el PR que la app asoció a la sesión', async ($, on) => {
+  const url = 'https://github.com/acme/web-app/pull/3'
+  const command = 'gh pr create --repo acme/web-app --fill 2>&1 | tail -1'
+  const { clock, outputs, runs } = engine(on, { [url]: {} }, [], '/proj/s1.jsonl')
+  outputs[command] = GH_TIP
+  const disk = files(on, { '/proj/s1.jsonl': '' })
+  await $.session.start(start)
+  await clock.settle()
+
+  // Un comando que no abre PRs no hace volver a leer el transcript.
+  await $.tool.call({ tool: 'Bash', command: 'gh pr view 3 --repo acme/web-app' })
+  await clock.advance(2 * 60_000)
+  expect(disk.reads).toHaveLength(0)
+
+  await $.tool.call({ tool: 'Bash', command })
+  // En el transcript quedan la llamada, su resultado y, unos segundos después, el PR asociado.
+  disk.put(
+    '/proj/s1.jsonl',
+    lines([
+      at(call('t1', 'Bash', { command }), '2026-11-18T15:02:00Z'),
+      at(answer('t1', GH_TIP), '2026-11-18T15:02:03Z'),
+      linked(url, '2026-11-18T15:02:08Z'),
+    ]),
+  )
+  await clock.advance(20_000)
+
+  expect(disk.reads).toHaveLength(1)
+  expect(runs.at(-1)).toContain(`u0=${url}`)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await shown(ui, 'desktop')).toEqual(['web-app#3'])
+  await ui.unmount()
 })
 
 test('con /clear la conversación nueva arranca sin los PRs de la anterior', async ($, on) => {
